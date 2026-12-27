@@ -10,19 +10,34 @@ use pocketmine\event\player\PlayerKickEvent;
 use pocketmine\event\player\PlayerLoginEvent;
 use pocketmine\event\player\PlayerQuitEvent;
 use pocketmine\lang\Translatable;
+use pocketmine\permission\DefaultPermissions;
 use pocketmine\player\Player;
 use pocketmine\plugin\PluginBase;
 use pocketmine\scheduler\ClosureTask;
 use pocketmine\utils\TextFormat;
+use rustcl\bridge\api\event\CloudConnectEvent;
+use rustcl\bridge\api\event\CloudDisconnectEvent;
+use rustcl\bridge\api\event\CloudMessageEvent;
+use rustcl\bridge\api\event\CloudPlayerJoinNetworkEvent;
+use rustcl\bridge\api\event\CloudPlayerQuitNetworkEvent;
+use rustcl\bridge\api\event\CloudPlayerSwitchServerEvent;
+use rustcl\bridge\api\event\CloudServerStartEvent;
+use rustcl\bridge\api\event\CloudServerStopEvent;
+use rustcl\bridge\api\event\CloudServerStatusChangeEvent;
+use rustcl\bridge\api\RustCloudAPI;
 
 final class RustBridge extends PluginBase{
 	public const PREFIX = "§8[§6RustCL§8] §r";
+	/** The variant without /hub and /lobby, installed by RustCL while hub_command_module is off. */
+	public const LBF = "RustBridgeLBF";
+	public const TEXT_TYPES = ["MESSAGE", "POPUP", "TIP", "TITLE", "ACTION_BAR", "TOAST_NOTIFICATION"];
 
 	private static ?self $instance = null;
 
 	private ?Connection $connection = null;
 	private string $name = "";
 	private string $template = "";
+	private string $transferAddress = "127.0.0.1";
 	private int $timeout = 15;
 	private float $lastPacket = 0;
 	private bool $verified = false;
@@ -30,6 +45,7 @@ final class RustBridge extends PluginBase{
 	private string $status = "ONLINE";
 	private float $cpuTime = 0;
 	private float $cpuAt = 0;
+	private ?SignModule $signs = null;
 
 	/** @var array<string, array<string, mixed>> */
 	public array $servers = [];
@@ -37,8 +53,14 @@ final class RustBridge extends PluginBase{
 	public array $templates = [];
 	/** @var array<string, array<string, mixed>> */
 	public array $players = [];
+	/** @var array<string, array<string, mixed>> */
+	public array $groups = [];
+	/** @var array<string, bool> */
+	public array $modules = [];
 	/** @var list<string> */
 	private array $maintenance = [];
+	/** @var list<string> lowercase names of the cloud's managers, made OP on every join */
+	private array $managers = [];
 	/** @var list<string> */
 	private array $notify = [];
 	/** @var array<string, \Closure(list<mixed>) : void> */
@@ -57,6 +79,7 @@ final class RustBridge extends PluginBase{
 			return;
 		}
 		$this->template = $config->getConfigString("template", "");
+		$this->transferAddress = $config->getConfigString("transfer-address", "127.0.0.1");
 		$this->timeout = max(5, $config->getConfigInt("server-timeout", 15));
 		try{
 			$this->connection = new Connection(
@@ -71,6 +94,7 @@ final class RustBridge extends PluginBase{
 			$this->getServer()->shutdown();
 			return;
 		}
+		$this->loadTemplateWorlds();
 		$this->lastPacket = microtime(true);
 		$this->request("ServerHandshakeRequestPacket", [$this->name, getmypid(), $this->getServer()->getMaxPlayers()], function(array $f) : void{
 			if(($f[0] ?? "") !== "VERIFIED"){
@@ -80,6 +104,7 @@ final class RustBridge extends PluginBase{
 			}
 			$this->verified = true;
 			$this->getLogger()->info("Connected to RustCL as " . $this->name);
+			(new CloudConnectEvent())->call();
 		});
 
 		$events = $this->getServer()->getPluginManager();
@@ -87,13 +112,28 @@ final class RustBridge extends PluginBase{
 		$events->registerEvent(PlayerJoinEvent::class, $this->onJoin(...), EventPriority::MONITOR, $this);
 		$events->registerEvent(PlayerQuitEvent::class, $this->onQuit(...), EventPriority::MONITOR, $this);
 		$events->registerEvent(PlayerKickEvent::class, $this->onKick(...), EventPriority::MONITOR, $this);
-		$this->getServer()->getCommandMap()->register("rustbridge", new CloudCommand($this));
+
+		$commands = $this->getServer()->getCommandMap();
+		$commands->register("rustbridge", new CloudCommand($this));
+		$commands->register("rustbridge", new NotifyCommand($this));
+		if($this->getName() !== self::LBF){
+			$commands->register("rustbridge", new HubCommand($this));
+		}
+
+		// Both variants share one config folder, so a template only needs plugin_data/RustBridge/config.yml.
+		$signs = new SignModule($this, $this->getServer()->getDataPath() . "plugin_data/RustBridge/");
+		$this->signs = $signs;
+		$events->registerEvents($signs, $this);
 
 		$tick = 0;
-		$this->getScheduler()->scheduleRepeatingTask(new ClosureTask(function() use (&$tick) : void{
+		$signEvery = $signs->updateTicks();
+		$this->getScheduler()->scheduleRepeatingTask(new ClosureTask(function() use (&$tick, $signEvery, $signs) : void{
 			$this->poll();
 			if(++$tick % 20 === 0){
 				$this->keepAlive();
+			}
+			if($tick % $signEvery === 0){
+				$signs->update();
 			}
 		}), 1);
 	}
@@ -103,13 +143,39 @@ final class RustBridge extends PluginBase{
 		$this->connection = null;
 	}
 
+	/** Loads every world the template ships in worlds/, so players and signs can use them without extra config. */
+	private function loadTemplateWorlds() : void{
+		$manager = $this->getServer()->getWorldManager();
+		foreach(scandir($this->getServer()->getDataPath() . "worlds") ?: [] as $world){
+			if($world === "." || $world === ".." || $manager->isWorldLoaded($world) || !$manager->isWorldGenerated($world)){
+				continue;
+			}
+			if($manager->loadWorld($world, true)){
+				$this->getLogger()->info("Loaded world " . $world);
+			}
+		}
+	}
+
+	/** Verified by RustCL and still connected. */
+	public function isConnected() : bool{
+		return $this->verified && $this->connection !== null;
+	}
+
 	public function getServerName() : string{
 		return $this->name;
+	}
+
+	public function getTemplateName() : string{
+		return $this->template;
 	}
 
 	/** @return list<string> */
 	public function notifyList() : array{
 		return $this->notify;
+	}
+
+	public function moduleOn(string $module) : bool{
+		return $this->modules[$module] ?? false;
 	}
 
 	/** Marks this server IN_GAME (hidden from lobby selection) or back to ONLINE/FULL. */
@@ -138,6 +204,56 @@ final class RustBridge extends PluginBase{
 		return count(array_filter($this->players, fn(array $p) => ($p["currentServer"] ?? null) === $server || ($p["currentProxy"] ?? null) === $server));
 	}
 
+	/**
+	 * Servers of a template that are online, emptiest first.
+	 * @return list<string>
+	 */
+	public function onlineServers(string $template, bool $includeFull = false) : array{
+		$out = [];
+		foreach($this->servers as $name => $s){
+			$status = $s["serverStatus"] ?? "";
+			if(($s["template"] ?? "") === $template && ($status === "ONLINE" || ($includeFull && $status === "FULL"))){
+				$out[] = (string) $name;
+			}
+		}
+		usort($out, fn(string $a, string $b) => ($this->playerCount($a) <=> $this->playerCount($b)) ?: strcmp($a, $b));
+		return $out;
+	}
+
+	/** The emptiest online server of a lobby template that isn't in maintenance, other than this one. */
+	public function lobbyServer() : ?string{
+		$best = null;
+		foreach($this->templates as $name => $t){
+			if(($t["lobby"] ?? false) !== true || ($t["maintenance"] ?? false) === true){
+				continue;
+			}
+			foreach($this->onlineServers((string) $name) as $server){
+				if($server !== $this->name && ($best === null || $this->playerCount($server) < $this->playerCount($best))){
+					$best = $server;
+				}
+			}
+		}
+		return $best;
+	}
+
+	/**
+	 * Moves a player to another cloud server. A player here without a proxy gets a direct transfer to
+	 * transfer-address and the target's port; everyone else is moved by the cloud (through their proxy,
+	 * or by the server they are on).
+	 */
+	public function transfer(string $player, string $server) : bool{
+		$target = $this->servers[$server] ?? null;
+		if($target === null || $server === ($this->players[$player]["currentServer"] ?? null)){
+			return false;
+		}
+		$online = $this->getServer()->getPlayerExact($player);
+		if($online === null || ($this->players[$player]["currentProxy"] ?? null) !== null){
+			$this->send("PlayerTransferPacket", [$player, $server]);
+			return true;
+		}
+		return $online->transfer($this->transferAddress, (int) $target["port"], "Moving to $server");
+	}
+
 	private function poll() : void{
 		if($this->connection === null){
 			return;
@@ -164,6 +280,7 @@ final class RustBridge extends PluginBase{
 
 	private function lost(string $why) : void{
 		$this->getLogger()->critical("$why, shutting down.");
+		(new CloudDisconnectEvent($why))->call();
 		$this->connection?->close();
 		$this->connection = null;
 		$this->getServer()->shutdown();
@@ -210,6 +327,7 @@ final class RustBridge extends PluginBase{
 		switch($name){
 			case "DisconnectPacket":
 				$this->getLogger()->info("RustCL stopped this server (" . ($f[0] ?? "") . ")");
+				(new CloudDisconnectEvent((string) ($f[0] ?? "")))->call();
 				$this->connection?->close();
 				$this->connection = null;
 				$this->getServer()->shutdown();
@@ -218,25 +336,77 @@ final class RustBridge extends PluginBase{
 				$this->servers = self::byName($f[0] ?? []);
 				$this->templates = self::byName($f[1] ?? []);
 				$this->players = self::byName($f[2] ?? []);
+				$this->groups = self::byName($f[3] ?? []);
 				break;
 			case "ServerSyncPacket":
+				$name = (string) ($f[0]["name"] ?? "");
+				$old = $this->servers[$name] ?? null;
 				self::sync($this->servers, $f);
+				$new = $this->servers[$name] ?? null;
+				if($old === null && $new !== null){
+					(new CloudServerStartEvent($name, (string) ($new["template"] ?? "")))->call();
+				}elseif($old !== null && $new === null){
+					(new CloudServerStopEvent($name, (string) ($old["template"] ?? "")))->call();
+				}elseif($old !== null && $new !== null && ($old["serverStatus"] ?? "") !== ($new["serverStatus"] ?? "")){
+					(new CloudServerStatusChangeEvent($name, (string) ($old["serverStatus"] ?? ""), (string) ($new["serverStatus"] ?? "")))->call();
+				}
 				break;
 			case "TemplateSyncPacket":
 				self::sync($this->templates, $f);
 				break;
 			case "PlayerSyncPacket":
+				$name = (string) ($f[0]["name"] ?? "");
+				$old = $this->players[$name] ?? null;
 				self::sync($this->players, $f);
+				$new = $this->players[$name] ?? null;
+				$from = $old["currentServer"] ?? null;
+				$to = $new["currentServer"] ?? null;
+				if($old === null && $new !== null){
+					(new CloudPlayerJoinNetworkEvent($name, $to === null ? null : (string) $to))->call();
+				}elseif($old !== null && $new === null){
+					(new CloudPlayerQuitNetworkEvent($name, $from === null ? null : (string) $from))->call();
+				}elseif($to !== null && $to !== $from){
+					(new CloudPlayerSwitchServerEvent($name, $from === null ? null : (string) $from, (string) $to))->call();
+				}
+				break;
+			case "CustomMessagePacket":
+				[$channel, $from, , $data] = $f + [null, null, null, null];
+				if(is_string($channel) && is_array($data)){
+					RustCloudAPI::deliver($channel, (string) $from, $data);
+					(new CloudMessageEvent($channel, (string) $from, $data))->call();
+				}
+				break;
+			case "ServerGroupSyncPacket":
+				self::sync($this->groups, $f);
+				break;
+			case "ModuleSyncPacket":
+				$this->modules = array_map(fn($on) => $on === true, (array) ($f[0] ?? []));
+				break;
+			case "SignSyncPacket":
+				$this->signs?->load(array_values(array_filter((array) ($f[0] ?? []), "is_array")));
 				break;
 			case "MaintenanceListSyncPacket":
 				$this->maintenance = array_values($f[0] ?? []);
+				break;
+			case "ManagerListSyncPacket":
+				$managers = array_values(array_unique(array_map(fn($n) => strtolower((string) $n), (array) ($f[0] ?? []))));
+				// Someone taken off the list loses OP; everyone on it who is online gets it right away.
+				foreach(array_diff($this->managers, $managers) as $removed){
+					$this->setOp($removed, false);
+				}
+				$this->managers = $managers;
+				foreach($this->getServer()->getOnlinePlayers() as $player){
+					if($this->isManager($player->getName())){
+						$this->setOp($player->getName(), true);
+					}
+				}
 				break;
 			case "NotificationListSyncPacket":
 				$this->notify = array_values($f[0] ?? []);
 				break;
 			case "CloudNotificationPacket":
 				foreach($this->getServer()->getOnlinePlayers() as $player){
-					if(in_array($player->getName(), $this->notify, true)){
+					if(in_array($player->getName(), $this->notify, true) && $player->hasPermission("rustbridge.notify")){
 						$player->sendMessage(self::PREFIX . ($f[2] ?? $f[0]));
 					}
 				}
@@ -251,7 +421,12 @@ final class RustBridge extends PluginBase{
 				}
 				break;
 			case "PlayerTransferPacket":
-				$this->getLogger()->warning("Can't move " . $f[0] . " to " . ($f[1] ?? "?") . ": transfers between servers need a proxy.");
+				// The cloud sends this here when the player has no proxy, so this server moves them itself.
+				$player = $this->getServer()->getPlayerExact((string) $f[0]);
+				$target = $this->servers[(string) ($f[1] ?? "")] ?? null;
+				if($player !== null && $target !== null){
+					$player->transfer($this->transferAddress, (int) $target["port"], "Moving to " . $f[1]);
+				}
 				break;
 			case "CommandExecuteRequestPacket":
 				$sender = new CapturingSender($this->getServer(), $this->getServer()->getLanguage());
@@ -303,8 +478,27 @@ final class RustBridge extends PluginBase{
 		}
 	}
 
+	public function isManager(string $player) : bool{
+		return in_array(strtolower($player), $this->managers, true);
+	}
+
+	/** Saves OP to ops.txt and applies it to the player now, also during login before they are in the online list. */
+	private function setOp(string $name, bool $op, ?Player $player = null) : void{
+		$server = $this->getServer();
+		if($op && !$server->isOp($name)){
+			$server->addOp($name);
+		}elseif(!$op && $server->isOp($name)){
+			$server->removeOp($name);
+		}
+		($player ?? $server->getPlayerExact($name))?->setBasePermission(DefaultPermissions::ROOT_OPERATOR, $op);
+	}
+
 	private function onLogin(PlayerLoginEvent $event) : void{
 		$player = $event->getPlayer();
+		// Before the maintenance check, so managers can join a template in maintenance too.
+		if($this->isManager($player->getName())){
+			$this->setOp($player->getName(), true, $player);
+		}
 		$template = $this->templates[$this->template] ?? [];
 		if(($template["maintenance"] ?? false) === true && !in_array($player->getName(), $this->maintenance, true) && !$player->hasPermission("rustbridge.maintenance.bypass")){
 			$event->setKickMessage(TextFormat::RED . "This server is in maintenance.");
